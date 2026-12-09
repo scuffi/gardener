@@ -2,23 +2,40 @@ import type { CloudflareAIBinding } from "@flue/runtime/cloudflare/workers-ai";
 
 /**
  * An AI Gateway reached over HTTPS rather than through the `AI` binding, so it
- * can live in another Cloudflare account. The token authenticates to the
- * gateway (`cf-aig-authorization`); provider keys or billing live on the
- * gateway, never in Gardener.
+ * can live in another Cloudflare account. Provider keys or billing live on the
+ * gateway, never in Gardener. It is one of:
+ *
+ * - `account`: a Cloudflare AI Gateway named by account and gateway ID, whose
+ *   token authenticates as `cf-aig-authorization`.
+ * - `access`: a gateway at its own URL behind Cloudflare Access, authenticated
+ *   with an Access service token. It identifies the caller by that token, so
+ *   it takes no `cf-aig-*` headers.
  */
-export interface ModelGatewayConfig {
-  accountId: string;
-  gatewayId: string;
-  token: string;
-  /** Sent as `cf-aig-metadata: {"project": …}` on every request, for attribution. */
-  project: string | null;
-}
+export type ModelGatewayConfig =
+  | {
+    kind: "account";
+    accountId: string;
+    gatewayId: string;
+    token: string;
+    /** Sent as `cf-aig-metadata: {"project": …}` on every request, for attribution. */
+    project: string | null;
+  }
+  | {
+    kind: "access";
+    /** The gateway's base URL: `https://…`, without a trailing slash. */
+    url: string;
+    clientId: string;
+    clientSecret: string;
+  };
 
 export interface ModelGatewayEnv {
   GARDENER_AI_GATEWAY_ACCOUNT_ID?: string;
   GARDENER_AI_GATEWAY_ID?: string;
   GARDENER_AI_GATEWAY_PROJECT?: string;
   GARDENER_AI_GATEWAY_TOKEN?: string;
+  GARDENER_AI_GATEWAY_URL?: string;
+  GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID?: string;
+  GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET?: string;
 }
 
 const GATEWAY_ORIGIN = "https://gateway.ai.cloudflare.com";
@@ -26,16 +43,29 @@ const GATEWAY_ORIGIN = "https://gateway.ai.cloudflare.com";
 export const GATEWAY_UNREACHABLE = "gardener_ai_gateway_unreachable";
 const ANTHROPIC_VERSION = "2023-06-01";
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+/**
+ * The API key an Access gateway is sent where a provider expects one. The
+ * gateway authenticates the Access token and holds the real provider keys.
+ */
+const ACCESS_GATEWAY_API_KEY = "cf-internal-gateway";
+/** Identifies Gardener's requests to an Access gateway, which asks plain HTTP clients for one. */
+const ACCESS_GATEWAY_USER_AGENT = "gardener-runtime";
 
 /**
  * The installation's external gateway, or null when none is configured. The
- * account and gateway vars decide: a leftover token alone means none, so
- * turning the gateway off never leaves runs half-configured. A gateway without
- * its token throws rather than silently using the account's own gateway.
+ * account and gateway vars, or the URL, decide: leftover secrets alone mean
+ * none, so turning the gateway off never leaves runs half-configured. A gateway
+ * without its secrets throws rather than silently using the account's own
+ * gateway, and so does one configured both ways.
  */
 export function modelGatewayConfig(env: ModelGatewayEnv): ModelGatewayConfig | null {
   const accountId = env.GARDENER_AI_GATEWAY_ACCOUNT_ID?.trim() || undefined;
   const gatewayId = env.GARDENER_AI_GATEWAY_ID?.trim() || undefined;
+  const url = env.GARDENER_AI_GATEWAY_URL?.trim() || undefined;
+  if (url && (accountId || gatewayId)) {
+    throw new Error("Gardener's AI Gateway is configured both by URL and by account; redeploy with one");
+  }
+  if (url) return accessGatewayConfig(url, env);
   const token = env.GARDENER_AI_GATEWAY_TOKEN?.trim() || undefined;
   const project = env.GARDENER_AI_GATEWAY_PROJECT?.trim() || null;
   if (!accountId && !gatewayId) return null;
@@ -45,7 +75,36 @@ export function modelGatewayConfig(env: ModelGatewayEnv): ModelGatewayConfig | n
   if (!IDENTIFIER.test(accountId) || !IDENTIFIER.test(gatewayId)) {
     throw new Error("Gardener's AI Gateway account or gateway ID is malformed");
   }
-  return { accountId, gatewayId, token, project };
+  return { kind: "account", accountId, gatewayId, token, project };
+}
+
+function accessGatewayConfig(value: string, env: ModelGatewayEnv): ModelGatewayConfig {
+  const clientId = env.GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID?.trim() || undefined;
+  const clientSecret = env.GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET?.trim() || undefined;
+  if (!clientId || !clientSecret) {
+    throw new Error("Gardener's AI Gateway is partially configured; redeploy with the gateway URL and its Access client ID and secret");
+  }
+  const url = accessGatewayUrl(value);
+  if (!url) throw new Error("Gardener's AI Gateway URL is malformed");
+  return { kind: "access", url, clientId, clientSecret };
+}
+
+/**
+ * An Access gateway's base URL without its trailing slash, or null unless it
+ * is plain `https://host[/path]`: credentials, a query or a fragment would end
+ * up on every model request.
+ */
+export function accessGatewayUrl(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || value.includes("?") || value.includes("#")) {
+    return null;
+  }
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
 }
 
 /**
@@ -164,15 +223,16 @@ export function gatewayRequest(
   inputs: Record<string, unknown>,
   options: Record<string, unknown> | undefined,
 ): { url: string; init: RequestInit } {
-  const base = `${GATEWAY_ORIGIN}/v1/${config.accountId}/${config.gatewayId}`;
   const route = gatewayRoute(modelId);
   const headers: Record<string, string> = {
     ...stringHeaders(options?.extraHeaders),
     "content-type": "application/json",
-    "cf-aig-authorization": `Bearer ${config.token}`,
+    ...gatewayAuthHeaders(config, route.anthropic),
   };
-  if (config.project) headers["cf-aig-metadata"] = JSON.stringify({ project: config.project });
   if (route.anthropic) headers["anthropic-version"] = ANTHROPIC_VERSION;
+  const base = config.kind === "access"
+    ? config.url
+    : `${GATEWAY_ORIGIN}/v1/${config.accountId}/${config.gatewayId}`;
   const signal = options?.signal instanceof AbortSignal ? options.signal : undefined;
   return {
     url: `${base}/${route.path}`,
@@ -182,6 +242,22 @@ export function gatewayRequest(
       body: JSON.stringify({ ...inputs, model: route.model }),
       ...(signal ? { signal } : {}),
     },
+  };
+}
+
+function gatewayAuthHeaders(config: ModelGatewayConfig, anthropic: boolean): Record<string, string> {
+  if (config.kind === "account") {
+    return {
+      "cf-aig-authorization": `Bearer ${config.token}`,
+      ...(config.project ? { "cf-aig-metadata": JSON.stringify({ project: config.project }) } : {}),
+    };
+  }
+  return {
+    "cf-access-client-id": config.clientId,
+    "cf-access-client-secret": config.clientSecret,
+    "user-agent": ACCESS_GATEWAY_USER_AGENT,
+    // Where each provider's own SDK would send its key.
+    ...(anthropic ? { "x-api-key": ACCESS_GATEWAY_API_KEY } : { authorization: `Bearer ${ACCESS_GATEWAY_API_KEY}` }),
   };
 }
 
@@ -204,8 +280,9 @@ function stringHeaders(value: unknown): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [name, header] of Object.entries(value)) {
     const lower = name.toLowerCase();
-    // Credentials come only from the configuration.
-    if (lower === "authorization" || lower === "x-api-key" || lower.startsWith("cf-aig-authorization")) continue;
+    // Credentials and attribution come only from the configuration.
+    if (lower === "authorization" || lower === "x-api-key" || lower === "user-agent"
+      || lower.startsWith("cf-aig-authorization") || lower === "cf-aig-metadata" || lower.startsWith("cf-access-")) continue;
     if (typeof header === "string") headers[name] = header;
   }
   return headers;

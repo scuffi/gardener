@@ -105,6 +105,27 @@ npx @scuffi/gardener deploy --workspace my-gardener \
   rotate the token, or pass `--ai-gateway off` to go back to the account's own gateway. An exported
   token is ignored when deploying an installation without a gateway.
 
+#### A gateway behind Cloudflare Access
+
+A gateway served at its own URL behind Cloudflare Access takes an Access service token instead.
+Pass its base URL to `--ai-gateway`, with the token's client ID and secret in the environment:
+
+```bash
+export GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID=...
+export GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET=...
+npx @scuffi/gardener deploy --workspace my-gardener --ai-gateway https://<gateway-host>
+```
+
+- Requests go to `<url>/anthropic/v1/messages`, `<url>/openai/responses` and
+  `<url>/compat/chat/completions`, with `CF-Access-Client-Id` and `CF-Access-Client-Secret`, and
+  without any `cf-aig-*` header: the gateway identifies Gardener by the service token, so
+  `--ai-gateway-project` does not apply.
+- The URL must be `https://host[/path]`, with no credentials, query or fragment.
+- The client ID and secret are stored only as the runtime Worker's
+  `GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID` and `GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET` secrets.
+  Export them again to rotate them. Switching between the two kinds of gateway, or to
+  `--ai-gateway off`, removes the previous kind's secrets.
+
 ### Capping model use
 
 A task runs once for every event that matches it. Two kinds of limit stop that from running away.

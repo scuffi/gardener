@@ -71,7 +71,7 @@ describe("Actions task hard limits", () => {
     expect(classifyTaskFailure(new Error("gardener_ai_gateway_unreachable: the AI Gateway could not be reached", { cause: new TypeError("fetch failed") })))
       .toEqual({ code: "provider-error", message: "The installation's AI Gateway could not be reached" });
     expect(classifyTaskFailure(flueFailure("Gardener's AI Gateway is partially configured; redeploy with the gateway account, gateway ID and token"))?.message)
-      .toMatch(/missing its token or ID; redeploy with GARDENER_AI_GATEWAY_TOKEN set/);
+      .toMatch(/missing its credentials or ID; redeploy with GARDENER_AI_GATEWAY_TOKEN, or the Access client ID and secret, set/);
 
     expect(classifyTaskFailure(flueFailure("A canonical conversation record violates the conversation stream contract."))).toBeNull();
     expect(classifyTaskFailure(undefined)).toBeNull();
