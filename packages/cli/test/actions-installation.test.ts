@@ -64,6 +64,7 @@ afterEach(() => {
   cloudflare.tables = [];
   cloudflare.workerExists = true;
   cloudflare.secrets = [];
+  cloudflare.wrangler.mockReset();
   if (originalToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
   else process.env.CLOUDFLARE_API_TOKEN = originalToken;
 });
@@ -154,7 +155,12 @@ describe("Actions-native installation topology", () => {
     cloudflare.facts = [{ key: "cli_version", value: "0.0.1" }, { key: "ai_gateway", value: "acct/gw" }];
     const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
     // The deploy stops later against the stubs; the gateway checks come first.
-    const outcome = await deployActions({ workspace: "demo-team", sourceRoot: ".", aiGateway: "off", aiGatewayToken: "t" })
+    const outcome = await deployActions({
+      workspace: "demo-team",
+      sourceRoot: ".",
+      aiGateway: "off",
+      aiGatewaySecrets: { GARDENER_AI_GATEWAY_TOKEN: "t" },
+    })
       .catch((error: unknown) => error);
     expect(String(outcome)).not.toMatch(/AI Gateway|GARDENER_AI_GATEWAY_TOKEN/);
     expect(warn).toHaveBeenCalledWith(expect.stringMatching(/GARDENER_AI_GATEWAY_TOKEN is set, but demo-team has no AI Gateway/));
@@ -162,6 +168,61 @@ describe("Actions-native installation topology", () => {
       expect(args).not.toContain("--secrets-file");
       expect(input).toBeUndefined();
     }
+    warn.mockRestore();
+  });
+
+  it("needs an Access gateway's client ID and secret before touching Cloudflare", async () => {
+    cloudflare.databases = [PROD_DATABASE];
+    cloudflare.facts = [{ key: "cli_version", value: "0.0.1" }, { key: "runtime_origin", value: "https://x.workers.dev" }];
+    const aiGateway = { url: "https://models.example.com" };
+    await expect(deployActions({ workspace: "demo-team", sourceRoot: ".", aiGateway }))
+      .rejects.toThrow("The AI Gateway needs its Access credentials: set GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID and GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET in the environment and rerun");
+    // The account gateway's token is no substitute, and only what is still missing is named.
+    cloudflare.secrets = ["GARDENER_AI_GATEWAY_TOKEN"];
+    await expect(deployActions({
+      workspace: "demo-team",
+      sourceRoot: ".",
+      aiGateway,
+      aiGatewaySecrets: { GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID: "id.access" },
+    })).rejects.toThrow(/needs its Access credentials: set GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET in/);
+    expect(cloudflare.wrangler).not.toHaveBeenCalled();
+  });
+
+  it("uploads an Access gateway's credentials with the deploy and removes the account gateway's token", async () => {
+    cloudflare.databases = [PROD_DATABASE];
+    cloudflare.facts = [{ key: "cli_version", value: "0.0.1" }, { key: "ai_gateway", value: "acct/gw" }];
+    // The deploy stops at the old token's removal, the last step this checks.
+    cloudflare.wrangler.mockImplementation((_root: string, _cwd: string, args: string[]) => {
+      if (args[0] === "secret") throw new Error("stop after removing the old secret");
+      return { status: 0, stdout: "https://gardener-demo-team.example.workers.dev", stderr: "" };
+    });
+    const warn = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const root = await mkdtemp(join(tmpdir(), "gardener-access-deploy-"));
+    await mkdir(join(root, "apps/gardener/dist/gardener_runtime"), { recursive: true });
+    await mkdir(join(root, "apps/gardener/migrations"), { recursive: true });
+    await writeFile(join(root, "apps/gardener/dist/gardener_runtime/index.js"), "export default 1;\n");
+    await writeFile(join(root, "apps/gardener/migrations/0001.sql"), "SELECT 1;\n");
+    // The deploy stops later against the stubs; the Worker deploy comes first.
+    await deployActions({
+      workspace: "demo-team",
+      sourceRoot: root,
+      aiGateway: { url: "https://models.example.com" },
+      aiGatewaySecrets: {
+        GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID: " id.access ",
+        GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET: "access-secret",
+        GARDENER_AI_GATEWAY_TOKEN: "leftover",
+      },
+    }).catch(() => undefined);
+    expect(warn).toHaveBeenCalledWith("GARDENER_AI_GATEWAY_TOKEN is set, but demo-team's AI Gateway doesn't use it; ignoring it");
+    const calls = cloudflare.wrangler.mock.calls as unknown as [string, string, string[], string | undefined][];
+    const deploy = calls.find(([, , args]) => args[0] === "deploy")!;
+    expect(deploy[2]).toEqual(expect.arrayContaining(["--secrets-file", "/dev/stdin"]));
+    expect(JSON.parse(deploy[3]!)).toEqual({
+      GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID: "id.access",
+      GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET: "access-secret",
+    });
+    const deleted = calls.filter(([, , args]) => args[0] === "secret" && args[1] === "delete").map(([, , args]) => args[2]);
+    expect(deleted).toEqual(["GARDENER_AI_GATEWAY_TOKEN"]);
     warn.mockRestore();
   });
 
@@ -201,6 +262,15 @@ describe("Actions-native installation topology", () => {
     expect(() => parseAiGateway("acct/gw", "has space")).toThrow(/--ai-gateway-project must be/);
   });
 
+  it("parses --ai-gateway as an Access gateway's URL", () => {
+    expect(parseAiGateway("https://models.example.com/", undefined)).toEqual({ url: "https://models.example.com" });
+    expect(parseAiGateway("https://models.example.com/team", undefined)).toEqual({ url: "https://models.example.com/team" });
+    expect(() => parseAiGateway("https://models.example.com", "p")).toThrow(/--ai-gateway-project needs an <account-id>\/<gateway-id> gateway/);
+    for (const bad of ["http://models.example.com", "https://u:p@models.example.com", "https://models.example.com/?k=1", "https://models.example.com/#x"]) {
+      expect(() => parseAiGateway(bad, undefined), bad).toThrow(/--ai-gateway URL must be https:\/\/host/);
+    }
+  });
+
   it("renders the gateway as vars, never the token", () => {
     const render = (aiGateway: AiGateway | null) => JSON.parse(renderRuntimeConfig({
       names: actionsResourceNames("demo-team"),
@@ -216,6 +286,10 @@ describe("Actions-native installation topology", () => {
       GARDENER_AI_GATEWAY_PROJECT: "agents-team-gardener",
     });
     expect(render({ accountId: "acct", gatewayId: "gw", project: null })).not.toHaveProperty("GARDENER_AI_GATEWAY_PROJECT");
+    expect(render({ url: "https://models.example.com" })).toEqual({
+      GARDENER_RELEASE_WORKFLOW_REF: DEFAULT_WORKFLOW_REF,
+      GARDENER_AI_GATEWAY_URL: "https://models.example.com",
+    });
     expect(render(null)).toEqual({ GARDENER_RELEASE_WORKFLOW_REF: DEFAULT_WORKFLOW_REF });
   });
 
@@ -524,6 +598,20 @@ describe("doctorActions", () => {
     expect(fetch).not.toHaveBeenCalled();
     // With the secret present the check passes and doctor carries on to the schema.
     cloudflare.secrets = ["GARDENER_AI_GATEWAY_TOKEN"];
+    cloudflare.tables = [];
+    await expect(doctorActions("demo-team", ".")).rejects.toThrow("Gardener D1 schema is incomplete");
+  });
+
+  it("fails when an Access gateway is configured but one of its Access secrets is missing", async () => {
+    installed();
+    cloudflare.facts = [...(cloudflare.facts ?? []), { key: "ai_gateway", value: "https://models.example.com" }];
+    expect((await resolveInstallation("demo-team")).aiGateway).toEqual({ url: "https://models.example.com" });
+    cloudflare.secrets = ["GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID", "GARDENER_AI_GATEWAY_TOKEN"];
+    vi.stubGlobal("fetch", vi.fn());
+    await expect(doctorActions("demo-team", ".")).rejects.toThrow(
+      "Gardener's AI Gateway has no Access credentials: set GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET and run gardener deploy --workspace demo-team",
+    );
+    cloudflare.secrets = ["GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID", "GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET"];
     cloudflare.tables = [];
     await expect(doctorActions("demo-team", ".")).rejects.toThrow("Gardener D1 schema is incomplete");
   });

@@ -75,7 +75,7 @@ export function classifyTaskFailure(cause: unknown): { code: "budget-exceeded" |
   if (detail.includes("AI Gateway is partially configured")) {
     return {
       code: "provider-error",
-      message: "The installation's AI Gateway is missing its token or ID; redeploy with GARDENER_AI_GATEWAY_TOKEN set",
+      message: "The installation's AI Gateway is missing its credentials or ID; redeploy with GARDENER_AI_GATEWAY_TOKEN, or the Access client ID and secret, set",
     };
   }
   if (detail.includes("task_tool_budget_exceeded")) {

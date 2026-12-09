@@ -35,17 +35,47 @@ export interface ActionsInstallation {
 }
 
 /**
- * An external AI Gateway the runtime sends non-Workers-AI models to. Its token
- * is a Worker secret, set from GARDENER_AI_GATEWAY_TOKEN and never stored here.
+ * An external AI Gateway the runtime sends non-Workers-AI models to: a
+ * Cloudflare AI Gateway by account and gateway ID, or a gateway at its own URL
+ * behind Cloudflare Access. Its credentials are Worker secrets, set from the
+ * environment (`gatewaySecretNames`) and never stored here.
  */
-export interface AiGateway {
+export type AiGateway = AccountAiGateway | AccessAiGateway;
+
+export interface AccountAiGateway {
   accountId: string;
   gatewayId: string;
   project: string | null;
 }
 
-/** The token's Worker secret and the environment variable `deploy` reads it from. */
+/** A gateway behind Cloudflare Access, which identifies Gardener by its Access service token. */
+export interface AccessAiGateway {
+  /** `https://host[/path]`, without a trailing slash. */
+  url: string;
+}
+
+export function isAccessGateway(gateway: AiGateway): gateway is AccessAiGateway {
+  return "url" in gateway;
+}
+
+/** The account gateway's token: its Worker secret and the environment variable `deploy` reads it from. */
 export const AI_GATEWAY_TOKEN = "GARDENER_AI_GATEWAY_TOKEN";
+/** An Access gateway's service token, as Worker secrets and the environment variables `deploy` reads. */
+export const AI_GATEWAY_ACCESS_CLIENT_ID = "GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID";
+export const AI_GATEWAY_ACCESS_CLIENT_SECRET = "GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET";
+
+/** The Worker secrets a gateway needs, each named as the environment variable that supplies it. */
+export function gatewaySecretNames(gateway: AiGateway | null): string[] {
+  if (!gateway) return [];
+  return isAccessGateway(gateway) ? [AI_GATEWAY_ACCESS_CLIENT_ID, AI_GATEWAY_ACCESS_CLIENT_SECRET] : [AI_GATEWAY_TOKEN];
+}
+
+function gatewayCredentialName(gateway: AiGateway): string {
+  return isAccessGateway(gateway) ? "Access credentials" : "token";
+}
+
+/** Gateway credentials from the environment, by secret name; empty values are left out. */
+export type AiGatewaySecrets = Partial<Record<string, string>>;
 
 interface InstallationFacts {
   runtime_origin?: string;
@@ -59,15 +89,22 @@ interface InstallationFacts {
 
 const GATEWAY_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
-/** Parses `--ai-gateway <account>/<gateway>`; "off" removes it. */
+/** Parses `--ai-gateway <account>/<gateway>` or `--ai-gateway https://…`; "off" removes it. */
 export function parseAiGateway(value: string, project: string | undefined): AiGateway | "off" {
   if (value === "off") {
     if (project !== undefined) throw new Error("--ai-gateway-project needs a gateway, not --ai-gateway off");
     return "off";
   }
+  if (value.includes("://")) {
+    // The Access token identifies the caller, so there is no project to send.
+    if (project !== undefined) throw new Error("--ai-gateway-project needs an <account-id>/<gateway-id> gateway, not a URL");
+    const url = accessGatewayUrl(value);
+    if (!url) throw new Error("--ai-gateway URL must be https://host[/path], without credentials, a query or a fragment");
+    return { url };
+  }
   const [accountId, gatewayId, ...rest] = value.split("/");
   if (!accountId || !gatewayId || rest.length > 0 || !GATEWAY_IDENTIFIER.test(accountId) || !GATEWAY_IDENTIFIER.test(gatewayId)) {
-    throw new Error("--ai-gateway must be <account-id>/<gateway-id>, or off");
+    throw new Error("--ai-gateway must be <account-id>/<gateway-id>, an https:// URL, or off");
   }
   if (project !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(project)) {
     throw new Error("--ai-gateway-project must be letters, digits, '.', '_' or '-', at most 64 characters");
@@ -75,8 +112,30 @@ export function parseAiGateway(value: string, project: string | undefined): AiGa
   return { accountId, gatewayId, project: project ?? null };
 }
 
+/**
+ * The base URL without its trailing slash, or null unless it is plain
+ * `https://host[/path]`. The runtime checks the same, as every model request
+ * is sent to it.
+ */
+export function accessGatewayUrl(value: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || value.includes("?") || value.includes("#")) {
+    return null;
+  }
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
+}
+
 function gatewayFromFacts(facts: InstallationFacts | null): AiGateway | null {
   if (!facts?.ai_gateway) return null;
+  if (facts.ai_gateway.includes("://")) {
+    const url = accessGatewayUrl(facts.ai_gateway);
+    return url ? { url } : null;
+  }
   const [accountId, gatewayId] = facts.ai_gateway.split("/");
   if (!accountId || !gatewayId) return null;
   return { accountId, gatewayId, project: facts.ai_gateway_project || null };
@@ -121,11 +180,13 @@ export function renderRuntimeConfig(input: {
     // even before a repository's enrollment has moved to it.
     vars: {
       GARDENER_RELEASE_WORKFLOW_REF: DEFAULT_WORKFLOW_REF,
-      ...(gateway ? {
+      ...(!gateway ? {} : isAccessGateway(gateway) ? {
+        GARDENER_AI_GATEWAY_URL: gateway.url,
+      } : {
         GARDENER_AI_GATEWAY_ACCOUNT_ID: gateway.accountId,
         GARDENER_AI_GATEWAY_ID: gateway.gatewayId,
         ...(gateway.project ? { GARDENER_AI_GATEWAY_PROJECT: gateway.project } : {}),
-      } : {}),
+      }),
     },
     durable_objects: { bindings: [
       { name: "RUNNER_SESSIONS", class_name: "TaskRunnerSession" },
@@ -240,8 +301,8 @@ export async function deployActions(input: {
   sourceRoot: string;
   /** Omitted keeps the installation's current gateway. */
   aiGateway?: AiGateway | "off";
-  /** The gateway token to set as a Worker secret; omitted keeps the current one. */
-  aiGatewayToken?: string;
+  /** The gateway's credentials to set as Worker secrets, by name; omitted ones keep their current value. */
+  aiGatewaySecrets?: AiGatewaySecrets;
 }): Promise<ActionsInstallation> {
   const workspace = workspaceName.parse(input.workspace);
   const sourceRoot = resolve(input.sourceRoot);
@@ -275,17 +336,30 @@ export async function deployActions(input: {
   const aiGateway = input.aiGateway === undefined ? previousGateway
     : input.aiGateway === "off" ? null
     : input.aiGateway;
-  const aiGatewayToken = input.aiGatewayToken?.trim() || undefined;
-  if (aiGateway && !aiGatewayToken
-    && !(workerPresent && workerSecretNames(cloudflareCwd, names.runtimeWorker).includes(AI_GATEWAY_TOKEN))) {
-    throw new Error(`The AI Gateway needs its token: set ${AI_GATEWAY_TOKEN} in the environment and rerun`);
+  const provided = Object.fromEntries(Object.entries(input.aiGatewaySecrets ?? {})
+    .map(([name, value]) => [name, value?.trim()])
+    .filter((entry): entry is [string, string] => Boolean(entry[1])));
+  const required = gatewaySecretNames(aiGateway);
+  const unsupplied = required.filter((name) => !provided[name]);
+  if (aiGateway && unsupplied.length > 0) {
+    const present = workerPresent ? workerSecretNames(cloudflareCwd, names.runtimeWorker) : [];
+    const missing = unsupplied.filter((name) => !present.includes(name));
+    if (missing.length > 0) {
+      throw new Error(`The AI Gateway needs its ${gatewayCredentialName(aiGateway)}: set ${missing.join(" and ")} in the environment and rerun`);
+    }
   }
-  // An exported token must not break deploys of installations without a
-  // gateway, nor --ai-gateway off; it is simply not uploaded.
-  if (!aiGateway && aiGatewayToken) {
-    console.error(`${AI_GATEWAY_TOKEN} is set, but ${workspace} has no AI Gateway; ignoring it`);
+  // Exported credentials must not break deploys of installations without a
+  // gateway, nor --ai-gateway off, nor one of the other kind; they are simply
+  // not uploaded.
+  for (const name of Object.keys(provided).filter((candidate) => !required.includes(candidate))) {
+    console.error(aiGateway
+      ? `${name} is set, but ${workspace}'s AI Gateway doesn't use it; ignoring it`
+      : `${name} is set, but ${workspace} has no AI Gateway; ignoring it`);
   }
-  const uploadedToken = aiGateway ? aiGatewayToken : undefined;
+  const uploaded = Object.fromEntries(required.filter((name) => provided[name]).map((name) => [name, provided[name]!]));
+  const uploadedSecrets = Object.keys(uploaded).length > 0 ? JSON.stringify(uploaded) : undefined;
+  // A previous gateway's secrets the current one doesn't use.
+  const staleSecrets = gatewaySecretNames(previousGateway).filter((name) => !required.includes(name));
 
   if (!(await isPackagedDistribution(sourceRoot))) {
     runCommand("pnpm", ["--filter", "@gardener/app", "build"], { cwd: sourceRoot, quiet: true });
@@ -306,17 +380,17 @@ export async function deployActions(input: {
     wrangler(sourceRoot, "apps/gardener", [
       "d1", "migrations", "apply", names.database, "--remote", "--config", runtimeConfig,
     ], undefined, { quiet: true });
-    // The token is uploaded with the new version, so the vars and the token
-    // change together. It is piped, never written to disk or an argument.
+    // The credentials are uploaded with the new version, so the vars and the
+    // secrets change together. They are piped, never written to disk or an argument.
     const runtimeDeploy = wrangler(sourceRoot, "apps/gardener", [
       "deploy", "--config", runtimeConfig,
-      ...(uploadedToken ? ["--secrets-file", "/dev/stdin"] : []),
-    ], uploadedToken ? JSON.stringify({ [AI_GATEWAY_TOKEN]: uploadedToken }) : undefined, { quiet: true });
+      ...(uploadedSecrets ? ["--secrets-file", "/dev/stdin"] : []),
+    ], uploadedSecrets, { quiet: true });
     runtimeOrigin = workerOrigin(runtimeDeploy, names.runtimeWorker);
-    // Without the gateway vars the runtime ignores a leftover token; remove it anyway.
-    if (!aiGateway && previousGateway) {
+    // Without their gateway's vars the runtime ignores leftover secrets; remove them anyway.
+    for (const name of staleSecrets) {
       wrangler(cloudflareCwd, ".", [
-        "secret", "delete", AI_GATEWAY_TOKEN, "--name", names.runtimeWorker,
+        "secret", "delete", name, "--name", names.runtimeWorker,
       ], "y\n", { quiet: true, allowFailure: true });
     }
   } finally {
@@ -332,8 +406,8 @@ export async function deployActions(input: {
     cli_version: version,
     deployment_hash: deploymentHash,
     deployed_at: new Date().toISOString(),
-    ai_gateway: aiGateway ? `${aiGateway.accountId}/${aiGateway.gatewayId}` : "",
-    ai_gateway_project: aiGateway?.project ?? "",
+    ai_gateway: !aiGateway ? "" : isAccessGateway(aiGateway) ? aiGateway.url : `${aiGateway.accountId}/${aiGateway.gatewayId}`,
+    ai_gateway_project: aiGateway && !isAccessGateway(aiGateway) ? aiGateway.project ?? "" : "",
   };
   executeD1(names.database, installationFactsSql(facts));
   return installation(workspace, accountId, names, database.uuid, runtimeOrigin, facts);
@@ -349,8 +423,8 @@ export function installationFactsSql(facts: Required<InstallationFacts>): string
 export async function upgradeActions(input: {
   workspace: string;
   sourceRoot: string;
-  /** Rotates the installation's AI Gateway token; omitted keeps it. */
-  aiGatewayToken?: string;
+  /** Rotates the installation's AI Gateway credentials; omitted ones keep their value. */
+  aiGatewaySecrets?: AiGatewaySecrets;
 }): Promise<{ previousHash: string | null; deploymentHash: string; changed: boolean }> {
   const names = actionsResourceNames(input.workspace);
   if (!listDatabases(isolatedWranglerDirectory()).some((candidate) => candidate.name === names.database)) {
@@ -472,11 +546,14 @@ export async function doctorActions(workspace: string, sourceRoot: string): Prom
   if (!workerExists(isolatedWranglerDirectory(), installation.cloudflare.runtimeWorker)) {
     throw new Error(`Gardener Worker ${installation.cloudflare.runtimeWorker} does not exist; run gardener deploy --workspace ${workspace}`);
   }
-  // Without its token every model sent to the gateway fails at run time, so
-  // this is as broken as a missing Worker, not a warning.
-  if (installation.aiGateway
-    && !workerSecretNames(isolatedWranglerDirectory(), installation.cloudflare.runtimeWorker).includes(AI_GATEWAY_TOKEN)) {
-    throw new Error(`Gardener's AI Gateway has no token: set ${AI_GATEWAY_TOKEN} and run gardener deploy --workspace ${workspace}`);
+  // Without its credentials every model sent to the gateway fails at run time,
+  // so this is as broken as a missing Worker, not a warning.
+  if (installation.aiGateway) {
+    const present = workerSecretNames(isolatedWranglerDirectory(), installation.cloudflare.runtimeWorker);
+    const missing = gatewaySecretNames(installation.aiGateway).filter((name) => !present.includes(name));
+    if (missing.length > 0) {
+      throw new Error(`Gardener's AI Gateway has no ${gatewayCredentialName(installation.aiGateway)}: set ${missing.join(" and ")} and run gardener deploy --workspace ${workspace}`);
+    }
   }
   const requiredTables = [
     "actions_control_audit",

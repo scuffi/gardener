@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  accessGatewayUrl,
   GATEWAY_ATTEMPTS,
   gatewayModelBinding,
   gatewayRequest,
@@ -8,8 +9,14 @@ import {
   type ModelGatewayConfig,
 } from "../src/harness/flue/gateway-binding";
 
-const config: ModelGatewayConfig = { accountId: "acct", gatewayId: "gw", token: "secret-token", project: "agents-team-gardener" };
+const config: ModelGatewayConfig = { kind: "account", accountId: "acct", gatewayId: "gw", token: "secret-token", project: "agents-team-gardener" };
 const base = "https://gateway.ai.cloudflare.com/v1/acct/gw";
+const access: ModelGatewayConfig = { kind: "access", url: "https://models.example.com", clientId: "id.access", clientSecret: "access-secret" };
+const accessEnv = {
+  GARDENER_AI_GATEWAY_URL: "https://models.example.com/",
+  GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID: " id.access ",
+  GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET: "access-secret",
+};
 const noWait = async () => {};
 
 describe("external AI Gateway binding", () => {
@@ -21,7 +28,7 @@ describe("external AI Gateway binding", () => {
       GARDENER_AI_GATEWAY_ACCOUNT_ID: "acct",
       GARDENER_AI_GATEWAY_ID: "gw",
       GARDENER_AI_GATEWAY_TOKEN: " t ",
-    })).toEqual({ accountId: "acct", gatewayId: "gw", token: "t", project: null });
+    })).toEqual({ kind: "account", accountId: "acct", gatewayId: "gw", token: "t", project: null });
     expect(() => modelGatewayConfig({ GARDENER_AI_GATEWAY_ACCOUNT_ID: "acct", GARDENER_AI_GATEWAY_ID: "gw" }))
       .toThrow(/partially configured/);
     expect(() => modelGatewayConfig({ GARDENER_AI_GATEWAY_ID: "gw", GARDENER_AI_GATEWAY_TOKEN: "t" }))
@@ -31,6 +38,37 @@ describe("external AI Gateway binding", () => {
       GARDENER_AI_GATEWAY_ID: "gw",
       GARDENER_AI_GATEWAY_TOKEN: "t",
     })).toThrow(/malformed/);
+  });
+
+  it("is configured by its URL and Access credentials instead", () => {
+    expect(modelGatewayConfig(accessEnv)).toEqual(access);
+    // Leftover Access credentials alone, as after turning the gateway off, mean none.
+    expect(modelGatewayConfig({ ...accessEnv, GARDENER_AI_GATEWAY_URL: "" })).toBeNull();
+    for (const missing of ["GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID", "GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET"] as const) {
+      expect(() => modelGatewayConfig({ ...accessEnv, [missing]: " " })).toThrow(/partially configured/);
+    }
+    expect(() => modelGatewayConfig({ ...accessEnv, GARDENER_AI_GATEWAY_URL: "http://models.example.com" }))
+      .toThrow(/URL is malformed/);
+    // Configured both ways is a broken deploy, not a choice to guess at.
+    expect(() => modelGatewayConfig({ ...accessEnv, GARDENER_AI_GATEWAY_ACCOUNT_ID: "acct", GARDENER_AI_GATEWAY_ID: "gw", GARDENER_AI_GATEWAY_TOKEN: "t" }))
+      .toThrow(/both by URL and by account/);
+  });
+
+  it("accepts only a plain https gateway URL", () => {
+    expect(accessGatewayUrl("https://models.example.com")).toBe("https://models.example.com");
+    expect(accessGatewayUrl("https://models.example.com/")).toBe("https://models.example.com");
+    expect(accessGatewayUrl("https://models.example.com/team/")).toBe("https://models.example.com/team");
+    for (const value of [
+      "http://models.example.com",
+      "https://user:pass@models.example.com",
+      "https://models.example.com/?key=1",
+      "https://models.example.com/?",
+      "https://models.example.com/#x",
+      "models.example.com",
+      "",
+    ]) {
+      expect(accessGatewayUrl(value), value).toBeNull();
+    }
   });
 
   it("routes each provider prefix to its native gateway endpoint", () => {
@@ -76,6 +114,46 @@ describe("external AI Gateway binding", () => {
     expect(request.init.method).toBe("POST");
     expect(gatewayRequest({ ...config, project: null }, "openai/x", {}, undefined).init.headers)
       .not.toHaveProperty("cf-aig-metadata");
+  });
+
+  it("sends an Access gateway's requests to its URL with its Access token and no cf-aig headers", () => {
+    const extraHeaders = {
+      "x-session-affinity": "s1",
+      Authorization: "Bearer injected",
+      "x-api-key": "injected",
+      "User-Agent": "injected",
+      "cf-aig-authorization": "Bearer injected",
+      "cf-aig-metadata": "{\"project\":\"injected\"}",
+      "CF-Access-Client-Id": "injected",
+      "cf-access-client-secret": "injected",
+    };
+    const anthropic = gatewayRequest(access, "anthropic/claude-opus-5-5", { stream: true }, { extraHeaders });
+    expect(anthropic.url).toBe("https://models.example.com/anthropic/v1/messages");
+    expect(JSON.parse(anthropic.init.body as string)).toEqual({ stream: true, model: "claude-opus-5-5" });
+    expect(anthropic.init.headers).toEqual({
+      "x-session-affinity": "s1",
+      "content-type": "application/json",
+      "cf-access-client-id": "id.access",
+      "cf-access-client-secret": "access-secret",
+      "user-agent": "gardener-runtime",
+      "x-api-key": "cf-internal-gateway",
+      "anthropic-version": "2023-06-01",
+    });
+
+    const openai = gatewayRequest(access, "openai/gpt-6.1-sol", { input: [] }, { extraHeaders });
+    expect(openai.url).toBe("https://models.example.com/openai/responses");
+    expect(openai.init.headers).toEqual({
+      "x-session-affinity": "s1",
+      "content-type": "application/json",
+      "cf-access-client-id": "id.access",
+      "cf-access-client-secret": "access-secret",
+      "user-agent": "gardener-runtime",
+      authorization: "Bearer cf-internal-gateway",
+    });
+
+    const other = gatewayRequest(access, "google-ai-studio/gemini-3.5-flash", { messages: [] }, undefined);
+    expect(other.url).toBe("https://models.example.com/compat/chat/completions");
+    expect(JSON.parse(other.init.body as string).model).toBe("google-ai-studio/gemini-3.5-flash");
   });
 
   it("keeps Workers AI models on the account's own binding", async () => {
@@ -171,5 +249,7 @@ describe("external AI Gateway binding", () => {
     const first = taskModelBinding(env);
     expect(first).not.toBe(AI);
     expect(taskModelBinding(env)).toBe(first);
+    const accessAI = { run: vi.fn() };
+    expect(taskModelBinding({ AI: accessAI, ...accessEnv })).not.toBe(accessAI);
   });
 });

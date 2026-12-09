@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import {
+  AI_GATEWAY_ACCESS_CLIENT_ID,
+  AI_GATEWAY_ACCESS_CLIENT_SECRET,
   AI_GATEWAY_TOKEN,
+  type AiGatewaySecrets,
   cliVersion,
   connectActions,
   deployActions,
@@ -91,7 +94,10 @@ Options:
   --ai-gateway <account>/<id>  Send non-Workers-AI models to this AI Gateway, which may be in
                                another account; its token comes from GARDENER_AI_GATEWAY_TOKEN.
                                "off" removes it. Omitted keeps the current gateway
-  --ai-gateway-project <name>  Project sent as cf-aig-metadata on every gateway request
+  --ai-gateway <https://url>   Or send them to the gateway at this URL behind Cloudflare Access;
+                               its service token comes from GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID
+                               and GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET
+  --ai-gateway-project <name>  Project sent as cf-aig-metadata on every <account>/<id> gateway request
 `;
 
 const DOCTOR_HELP = `gardener doctor
@@ -218,7 +224,7 @@ async function main(argv: string[]): Promise<void> {
       workspace: requiredStringFlag(flags, "workspace"),
       sourceRoot,
       ...(gateway === undefined ? {} : { aiGateway: parseAiGateway(gateway, project) }),
-      ...gatewayToken(),
+      aiGatewaySecrets: gatewaySecrets(),
     });
     console.log(JSON.stringify(installation, null, 2));
     return;
@@ -227,7 +233,7 @@ async function main(argv: string[]): Promise<void> {
     const workspace = requiredStringFlag(flags, "workspace");
     // Before anything remote, so a wrong directory changes nothing.
     await requireProject(repositoryRoot);
-    const runtime = await upgradeActions({ workspace, sourceRoot, ...gatewayToken() });
+    const runtime = await upgradeActions({ workspace, sourceRoot, aiGatewaySecrets: gatewaySecrets() });
     try {
       const project = await upgradeProjectRelease({ repositoryRoot });
       const build = await buildProject({ repositoryRoot });
@@ -283,7 +289,7 @@ async function main(argv: string[]): Promise<void> {
     const repository = requiredStringFlag(flags, "repository");
     printInit(await initializeProject({ repositoryRoot, demos: flags.get("demos") === true }));
     printBuild(await buildProject({ repositoryRoot }));
-    await deployActions({ workspace, sourceRoot, ...gatewayToken() });
+    await deployActions({ workspace, sourceRoot, aiGatewaySecrets: gatewaySecrets() });
     console.log(JSON.stringify(await connectActions({
       workspace,
       repository,
@@ -396,10 +402,10 @@ function printBuildWarnings(result: { warnings: string[] }): void {
   for (const warning of result.warnings) terminal.warn(warning);
 }
 
-/** The AI Gateway token from the environment, for commands that deploy the runtime. */
-function gatewayToken(): { aiGatewayToken?: string } {
-  const token = process.env[AI_GATEWAY_TOKEN];
-  return token ? { aiGatewayToken: token } : {};
+/** The AI Gateway credentials from the environment, for commands that deploy the runtime. */
+function gatewaySecrets(): AiGatewaySecrets {
+  return Object.fromEntries([AI_GATEWAY_TOKEN, AI_GATEWAY_ACCESS_CLIENT_ID, AI_GATEWAY_ACCESS_CLIENT_SECRET]
+    .flatMap((name) => process.env[name] ? [[name, process.env[name]]] : []));
 }
 
 function requiredStringFlag(flags: Map<string, string | true>, name: string): string {

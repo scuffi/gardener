@@ -16,6 +16,7 @@ access to the account can run any command. One installation can serve many repos
 | `CLOUDFLARE_ACCOUNT_ID` | `deploy`, `yolo`, `upgrade` | The account to deploy to, when your Wrangler login can see several. |
 | `CLOUDFLARE_API_TOKEN` | `deploy`, `yolo`, `upgrade` | Needed only if Cloudflare Access protects every `workers.dev` hostname on the account: a token with **Access: Apps and Policies Edit**, so `deploy` can let GitHub Actions reach the runtime. `CF_API_TOKEN` is read if it is unset. |
 | `GARDENER_AI_GATEWAY_TOKEN` | `deploy --ai-gateway`, `upgrade`, `yolo` | Token for an AI Gateway in another account. Stored as a Worker secret, never on disk. Exported during `upgrade` or a redeploy of an installation with a gateway, it replaces the stored token. |
+| `GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID`, `GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET` | `deploy --ai-gateway <https://url>`, `upgrade`, `yolo` | Cloudflare Access service token for an AI Gateway behind Access. Stored as Worker secrets, never on disk. Exported during `upgrade` or a redeploy, they replace the stored ones. |
 
 ## Commands
 
@@ -80,7 +81,10 @@ Options:
   --ai-gateway <account>/<id>  Send non-Workers-AI models to this AI Gateway, which may be in
                                another account; its token comes from GARDENER_AI_GATEWAY_TOKEN.
                                "off" removes it. Omitted keeps the current gateway
-  --ai-gateway-project <name>  Project sent as cf-aig-metadata on every gateway request
+  --ai-gateway <https://url>   Or send them to the gateway at this URL behind Cloudflare Access;
+                               its service token comes from GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID
+                               and GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET
+  --ai-gateway-project <name>  Project sent as cf-aig-metadata on every <account>/<id> gateway request
 ```
 
 ### `connect`

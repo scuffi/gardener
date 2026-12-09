@@ -283,10 +283,11 @@ CLI version and deployment digest (none of them secret) in the workspace's D1.
 A `CLOUDFLARE_API_TOKEN`, when provided for Cloudflare Access, is used in memory only. It is never
 written to disk, D1, the Worker, GitHub, or command arguments.
 
-A `GARDENER_AI_GATEWAY_TOKEN`, when provided for an [external AI Gateway](docs/operations.md#ai-gateway),
-is piped to `wrangler deploy` and stored only as the runtime Worker's secret. It is never written to
-disk, D1, GitHub, or command arguments, and never reaches a runner. Anyone who can edit the
-runtime Worker can use it. The gateway sees every request, including repository content the model
+A `GARDENER_AI_GATEWAY_TOKEN`, or a `GARDENER_AI_GATEWAY_ACCESS_CLIENT_ID` and
+`GARDENER_AI_GATEWAY_ACCESS_CLIENT_SECRET` for a gateway behind Cloudflare Access, when provided for an
+[external AI Gateway](docs/operations.md#ai-gateway), is piped to `wrangler deploy` and stored only
+as the runtime Worker's secrets. They are never written to disk, D1, GitHub, or command arguments,
+and never reach a runner. Anyone who can edit the runtime Worker can use them. The gateway sees every request, including repository content the model
 reads.
 
 A `GARDENER_CHAT_WEBHOOK` repository secret, when set, is a credential for posting to one chat
